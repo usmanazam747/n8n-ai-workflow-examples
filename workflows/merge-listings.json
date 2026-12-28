@@ -1,0 +1,317 @@
+{
+  "id": "mergeListings001",
+  "name": "Merge property listings",
+  "nodes": [
+    {
+      "id": "every-morning",
+      "name": "Every morning",
+      "type": "n8n-nodes-base.scheduleTrigger",
+      "typeVersion": 1.2,
+      "position": [
+        0,
+        0
+      ],
+      "parameters": {
+        "rule": {
+          "interval": [
+            {
+              "field": "days",
+              "triggerAtHour": 6
+            }
+          ]
+        }
+      }
+    },
+    {
+      "id": "run-by-hand",
+      "name": "Run by hand",
+      "type": "n8n-nodes-base.manualTrigger",
+      "typeVersion": 1,
+      "position": [
+        0,
+        180
+      ],
+      "parameters": {}
+    },
+    {
+      "id": "settings",
+      "name": "Settings",
+      "type": "n8n-nodes-base.set",
+      "typeVersion": 3.4,
+      "position": [
+        220,
+        0
+      ],
+      "parameters": {
+        "includeOtherFields": true,
+        "assignments": {
+          "assignments": [
+            {
+              "id": "sourceA",
+              "name": "sourceA",
+              "value": "https://example.invalid/source-a",
+              "type": "string"
+            },
+            {
+              "id": "sourceB",
+              "name": "sourceB",
+              "value": "https://example.invalid/source-b",
+              "type": "string"
+            },
+            {
+              "id": "storeUrl",
+              "name": "storeUrl",
+              "value": "https://example.invalid/listings",
+              "type": "string"
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "source-a",
+      "name": "Source A",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        -100
+      ],
+      "parameters": {
+        "url": "={{ $('Settings').first().json.sourceA }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "source-b",
+      "name": "Source B",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        440,
+        100
+      ],
+      "parameters": {
+        "url": "={{ $('Settings').first().json.sourceB }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000,
+      "onError": "continueRegularOutput"
+    },
+    {
+      "id": "wait-for-both",
+      "name": "Wait for both",
+      "type": "n8n-nodes-base.merge",
+      "typeVersion": 3,
+      "position": [
+        660,
+        0
+      ],
+      "parameters": {
+        "mode": "append"
+      }
+    },
+    {
+      "id": "merge-and-check",
+      "name": "Merge and check",
+      "type": "n8n-nodes-base.code",
+      "typeVersion": 2,
+      "position": [
+        880,
+        0
+      ],
+      "parameters": {
+        "jsCode": "// Rules for the listings workflow. Plain functions: tested in tests/, embedded by build.mjs.\n\n/** 1250.5, \"1250.50\", \"1.250,50 €\" and \"1.250\" all become cents. Anything unclear becomes null. */\nfunction cents(value) {\n  if (typeof value === 'number') return value > 0 && Number.isFinite(value) ? Math.round(value * 100) : null;\n  if (typeof value !== 'string') return null;\n  const s = value.replace(/€|EUR/gi, '').trim();\n  let number = null;\n  if (/^\\d{1,3}(\\.\\d{3})+(,\\d{1,2})?$/.test(s) || /^\\d+,\\d{1,2}$/.test(s)) {\n    number = Number(s.replaceAll('.', '').replace(',', '.'));\n  } else if (/^\\d+(\\.\\d{1,2})?$/.test(s)) {\n    number = Number(s);\n  }\n  return number > 0 ? Math.round(number * 100) : null;\n}\n\nfunction decimal(value) {\n  const c = cents(typeof value === 'string' ? value.replace(/m²|qm/gi, '').trim() : value);\n  return c === null ? null : c / 100;\n}\n\n/** \"Musterstr. 5 A\" and \"Musterstraße 5a\" are the same address. */\nfunction addressKey(street, zip) {\n  const s = street\n    .toLowerCase()\n    .replace(/ß/g, 'ss')\n    .replace(/str(?:\\.|asse)?(?=\\s|\\d|$)/g, 'str')\n    .replace(/[^\\p{L}\\d]/gu, '');\n  return `${zip}|${s}`;\n}\n\n// One reader per source: they only translate field names.\nconst READERS = {\n  A: (r) => ({ id: r?.id, street: r?.street, zip: r?.zip, rooms: r?.rooms, size: r?.sqm, rent: r?.cold_rent }),\n  B: (r) => ({\n    id: r?.objektnr,\n    street: r?.strasse,\n    zip: r?.plz,\n    rooms: r?.zimmer,\n    size: r?.wohnflaeche,\n    rent: r?.kaltmiete,\n  }),\n};\n\nfunction normalize(source, raw) {\n  const r = READERS[source](raw);\n  const problems = [];\n  const street = typeof r.street === 'string' && /\\d/.test(r.street) ? r.street.trim() : null;\n  const zip = /^\\d{5}$/.test(String(r.zip ?? '')) ? String(r.zip) : null;\n  const listing = { street, zip, rooms: decimal(r.rooms), size: decimal(r.size), rentCents: cents(r.rent) };\n  if (r.id === undefined || r.id === null || r.id === '') problems.push('id');\n  for (const [name, value] of Object.entries(listing)) if (value === null) problems.push(name);\n  return { listing: { ...listing, sources: { [source]: String(r.id) } }, problems };\n}\n\nconst sameFlat = (a, b) =>\n  addressKey(a.street, a.zip) === addressKey(b.street, b.zip) &&\n  a.rooms === b.rooms &&\n  Math.abs(a.size - b.size) <= 1;\n\n/** `a` and `b` are arrays, or null if the source could not be read. */\nfunction mergeListings(a, b) {\n  const rejected = [];\n  const read = (source, rows) =>\n    (rows ?? []).flatMap((raw) => {\n      const { listing, problems } = normalize(source, raw);\n      if (problems.length === 0) return [{ ...listing, check: [] }];\n      rejected.push({ source, id: listing.sources[source], problems });\n      return [];\n    });\n  const listA = read('A', a);\n  const listB = read('B', b);\n  const used = new Set();\n  const listings = listA.map((x) => {\n    const matches = listB.filter((y) => sameFlat(x, y));\n    const rivals = matches.length === 1 ? listA.filter((z) => sameFlat(z, matches[0])).length : 0;\n    if (matches.length === 0) return x;\n    // Two similar flats in one building: a person has to say which is which.\n    if (matches.length > 1 || rivals > 1) return { ...x, check: ['several possible matches'] };\n    const [y] = matches;\n    used.add(y);\n    const merged = { ...x, sources: { ...x.sources, ...y.sources } };\n    if (x.rentCents === y.rentCents) return merged;\n    // Never pick a price silently.\n    return {\n      ...merged,\n      rentCents: null,\n      rentBySource: { A: x.rentCents, B: y.rentCents },\n      check: ['rent differs between sources'],\n    };\n  });\n  for (const y of listB) {\n    if (used.has(y)) continue;\n    const unclear = listA.some((x) => sameFlat(x, y));\n    listings.push(unclear ? { ...y, check: ['several possible matches'] } : y);\n  }\n  const unread = [...(a === null ? ['A'] : []), ...(b === null ? ['B'] : [])];\n  return { complete: unread.length === 0, unread, listings, rejected };\n}\n\nconst rows = (name, key) => {\n  const reply = $(name).first()?.json;\n  return Array.isArray(reply?.[key]) ? reply[key] : null; // null: source down or unknown format\n};\nreturn [{ json: mergeListings(rows('Source A', 'listings'), rows('Source B', 'objekte')) }];\n"
+      }
+    },
+    {
+      "id": "any-source-read-",
+      "name": "Any source read?",
+      "type": "n8n-nodes-base.if",
+      "typeVersion": 2.2,
+      "position": [
+        1100,
+        0
+      ],
+      "parameters": {
+        "conditions": {
+          "options": {
+            "caseSensitive": true,
+            "leftValue": "",
+            "typeValidation": "strict",
+            "version": 2
+          },
+          "combinator": "and",
+          "conditions": [
+            {
+              "id": "c1",
+              "leftValue": "={{ $json.unread.length < 2 }}",
+              "rightValue": "",
+              "operator": {
+                "type": "boolean",
+                "operation": "true",
+                "singleValue": true
+              }
+            }
+          ]
+        },
+        "options": {}
+      }
+    },
+    {
+      "id": "save-listings",
+      "name": "Save listings",
+      "type": "n8n-nodes-base.httpRequest",
+      "typeVersion": 4.2,
+      "position": [
+        1320,
+        -100
+      ],
+      "parameters": {
+        "method": "POST",
+        "url": "={{ $('Settings').first().json.storeUrl }}",
+        "sendBody": true,
+        "specifyBody": "json",
+        "jsonBody": "={{ JSON.stringify($json) }}",
+        "options": {
+          "timeout": 20000
+        }
+      },
+      "retryOnFail": true,
+      "maxTries": 3,
+      "waitBetweenTries": 1000
+    },
+    {
+      "id": "stop-no-data",
+      "name": "Stop: no data",
+      "type": "n8n-nodes-base.stopAndError",
+      "typeVersion": 1,
+      "position": [
+        1320,
+        100
+      ],
+      "parameters": {
+        "errorMessage": "Both sources failed. Nothing was saved."
+      }
+    }
+  ],
+  "connections": {
+    "Every morning": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Run by hand": {
+      "main": [
+        [
+          {
+            "node": "Settings",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Settings": {
+      "main": [
+        [
+          {
+            "node": "Source A",
+            "type": "main",
+            "index": 0
+          },
+          {
+            "node": "Source B",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Source A": {
+      "main": [
+        [
+          {
+            "node": "Wait for both",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Source B": {
+      "main": [
+        [
+          {
+            "node": "Wait for both",
+            "type": "main",
+            "index": 1
+          }
+        ]
+      ]
+    },
+    "Wait for both": {
+      "main": [
+        [
+          {
+            "node": "Merge and check",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Merge and check": {
+      "main": [
+        [
+          {
+            "node": "Any source read?",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    },
+    "Any source read?": {
+      "main": [
+        [
+          {
+            "node": "Save listings",
+            "type": "main",
+            "index": 0
+          }
+        ],
+        [
+          {
+            "node": "Stop: no data",
+            "type": "main",
+            "index": 0
+          }
+        ]
+      ]
+    }
+  },
+  "active": false,
+  "settings": {
+    "executionOrder": "v1",
+    "timezone": "Europe/Berlin"
+  },
+  "pinData": {}
+}
